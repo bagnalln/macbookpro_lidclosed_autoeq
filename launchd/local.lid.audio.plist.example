@@ -11,8 +11,7 @@
   <string>local.lid.audio</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/bash</string>
-    <string>/Users/you/bin/lid-audio.sh</string>
+    <string>/Users/you/bin/lid-audio-watcher</string>
   </array>
   <key>RunAtLoad</key>
   <true/>

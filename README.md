@@ -14,7 +14,7 @@ closed and which lack Apple's built-in lid-closed speaker tuning.
 | [BlackHole 2ch](https://github.com/ExistentialAudio/BlackHole) | Virtual loopback audio driver (`brew install --cask blackhole-2ch`) |
 | [SystemEQ for Mac](https://github.com/denzam/SystemEQ-for-Mac) (GPL-3.0) | Applies the closed-lid parametric EQ curve, then renders to the built-in speakers (`brew install --cask denzam/systemeq/systemeq`) |
 | [switchaudio-osx](https://github.com/deweller/switchaudio-osx) (`SwitchAudioSource`) | CLI control of the macOS default output device (`brew install switchaudio-osx`) |
-| `lid-audio.sh` + `local.lid.audio` LaunchAgent | Persistent 1-second watcher for `AppleClamshellState` that drives the chain |
+| `lid-audio-watcher` + `local.lid.audio` LaunchAgent | Event-driven watcher (`AppleClamshellState`, Core Audio output, SystemEQ lifecycle) that drives the chain — no polling |
 
 **Closed lid** → SystemEQ for Mac runs with the closed-lid curve. In its
 BlackHole backend mode the app makes `BlackHole 2ch` the default output and
@@ -113,7 +113,7 @@ the app to double-check the curve.
 
 | Path | Purpose |
 | :--- | :--- |
-| `~/bin/lid-audio.sh` | Watcher (launchd runs it in a 1 s loop) |
+| `~/bin/lid-audio-watcher` | Watcher (event-driven: IOKit clamshell notifications, Core Audio output listeners, SystemEQ launch/terminate notifications — no polling) |
 | `~/bin/lid-audio-setup-eq.sh` | Pre-seed / inspect SystemEQ preferences |
 | `~/bin/lid-audio-install.sh` | Write the plist + load the LaunchAgent |
 | `~/bin/lid-audio-verify.sh` | Verification summary |
@@ -125,7 +125,7 @@ the app to double-check the curve.
 ## Usage / verification
 
 ```bash
-~/bin/lid-audio.sh --status       # lid, default output, app, agent, recent log
+~/bin/lid-audio-watcher --status       # lid, default output, app, agent, recent log
 ~/bin/lid-audio-verify.sh         # full summary
 ~/bin/lid-audio-setup-eq.sh --show  # inspect seeded curve/settings
 tail -f ~/Library/Logs/lid-audio.log
@@ -135,7 +135,7 @@ launchctl print gui/$(id -u)/local.lid.audio
 Checklist (from the plan):
 
 1. `SwitchAudioSource -a -t output` lists `MacBook Pro Speakers` and `BlackHole 2ch`.
-2. With the lid closed, `lid-audio.sh --status` shows default output
+2. With the lid closed, `lid-audio-watcher --status` shows default output
    `BlackHole 2ch`, SystemEQ running, `physical output kind: builtIn`, and a
    test sound plays through the speakers with the EQ applied.
 3. `launchctl list | grep local.lid.audio` shows exit status `0`.
@@ -151,7 +151,7 @@ restart it afterwards with `~/bin/lid-audio-install.sh`):
 
 ```bash
 launchctl bootout gui/$(id -u)/local.lid.audio
-LID_AUDIO_TEST_LID=No ~/bin/lid-audio.sh --once
+LID_AUDIO_TEST_LID=No ~/bin/lid-audio-watcher --once
 ```
 
 ## Optional: Native (Process Tap) backend

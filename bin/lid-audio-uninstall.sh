@@ -12,6 +12,8 @@ APP_NAME="SystemEQ for Mac"
 DOMAIN="com.denzam.SystemEQ"
 
 launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
+sleep 0.5
+pkill -x "lid-audio-watcher" 2>/dev/null || true
 
 if pgrep -x "$APP_NAME" >/dev/null 2>&1; then
     osascript -e "tell application \"$APP_NAME\" to quit" >/dev/null 2>&1 || true
@@ -21,12 +23,15 @@ if pgrep -x "$APP_NAME" >/dev/null 2>&1; then
 fi
 
 # Put audio back on the built-in speakers if BlackHole was left as default.
-SPEAKERS="$(/opt/homebrew/bin/SwitchAudioSource -a -t output 2>/dev/null | grep -E '^MacBook (Pro|Air).*Speakers$' | head -n 1)"
-if [ -n "$SPEAKERS" ] && [ "$(/opt/homebrew/bin/SwitchAudioSource -c -t output 2>/dev/null)" != "$SPEAKERS" ]; then
-    /opt/homebrew/bin/SwitchAudioSource -s "$SPEAKERS" -t output 2>/dev/null || true
+SWITCH_AUDIO="$(command -v SwitchAudioSource || echo /opt/homebrew/bin/SwitchAudioSource)"
+SPEAKERS="$("$SWITCH_AUDIO" -a -t output 2>/dev/null | grep -E '^MacBook (Pro|Air).*Speakers$' | head -n 1)"
+if [ -n "$SPEAKERS" ] && [ "$("$SWITCH_AUDIO" -c -t output 2>/dev/null)" != "$SPEAKERS" ]; then
+    "$SWITCH_AUDIO" -s "$SPEAKERS" -t output 2>/dev/null || true
 fi
 
 rm -f "$PLIST" \
+      "$HOME/bin/lid-audio-watcher" \
+      "$HOME/bin/lid-audio-watcher.swift" \
       "$HOME/bin/lid-audio.sh" \
       "$HOME/bin/lid-audio-setup-eq.sh" \
       "$HOME/bin/lid-audio-install.sh" \
