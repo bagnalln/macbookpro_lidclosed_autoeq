@@ -71,7 +71,11 @@ output:
   within ~1 s and relaunches the app.
 * **Volume:** SystemEQ's own BlackHole gain staging / volume handoff handles the
   normal path; the watcher's fallback `SwitchAudioSource` switch mirrors volume
-  and mute onto the new output.
+  and mute onto the new output. Because SystemEQ resets BlackHole's virtual
+  volume to 100% on launch, the watcher saves the user's listening level when
+  leaving the chain (or from the speakers before a normal launch) and re-applies
+  it to BlackHole before steering — so returning to the speakers keeps the
+  previous volume instead of jumping to maximum.
 
 ## Closed-lid EQ curve (starting point)
 

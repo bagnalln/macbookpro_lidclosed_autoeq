@@ -105,6 +105,14 @@ final class LidAudioWatcher {
     /// Output devices seen on the previous evaluation. Used to detect a freshly
     /// connected device (e.g. Bluetooth earbuds) appearing in the device list.
     private var knownOutputIDs: Set<AudioDeviceID>?
+    /// The user's listening level to re-apply to BlackHole right before steering
+    /// SystemEQ back to the built-in speakers. SystemEQ resets BlackHole's
+    /// "virtual volume" to 100% (max) on every launch and forces the physical
+    /// speakers to unity, so without this the first thing heard after re-arming
+    /// is full blast. Captured from the speakers before a normal launch, or from
+    /// BlackHole when leaving the chain for an external output; consumed once
+    /// the steer is issued.
+    private var steerVolume: (scalar: Float, muted: Bool)?
     private var pendingSteerPID: pid_t = 0
     private var pendingSteerSince = Date.distantPast
     private var idleAppPID: pid_t = 0
@@ -282,6 +290,10 @@ final class LidAudioWatcher {
 
     func outputDeviceNames() -> [String] {
         allDeviceIDs().filter { outputChannelCount($0) > 0 }.compactMap { deviceName($0) }
+    }
+
+    private func outputDeviceID(named name: String) -> AudioDeviceID? {
+        allDeviceIDs().first { outputChannelCount($0) > 0 && deviceName($0) == name }
     }
 
     /// Resolve the remembered external device to a currently-valid output
@@ -503,6 +515,18 @@ final class LidAudioWatcher {
             return
         }
         missingBlackHoleLogged = false
+        // Remember the user's listening level before SystemEQ takes over: its
+        // startup resets BlackHole's virtual volume to 100% and forces the
+        // physical speakers to unity. If a level was already saved when leaving
+        // for an external output, keep that instead.
+        if steerVolume == nil, let currentID = defaultOutputDeviceID(), let currentName = deviceName(currentID) {
+            let speakersName = speakersDeviceID().flatMap { deviceName($0) } ?? ""
+            if currentName == Self.closedDeviceName || (!speakersName.isEmpty && currentName == speakersName),
+               let volume = readVolume(currentID) {
+                steerVolume = volume
+                log("saved system volume \(Int((volume.scalar * 100).rounded()))% from \"\(currentName)\"")
+            }
+        }
         let now = Date()
         let elapsed = now.timeIntervalSince(lastLaunchTime)
         if elapsed < Self.launchBackoff {
@@ -671,6 +695,12 @@ final class LidAudioWatcher {
                 if let app {
                     let pid = app.processIdentifier
                     if steeredPID != pid {
+                        // SystemEQ reset BlackHole's virtual volume to 100% on
+                        // launch; put the saved level back as soon as it claims
+                        // BlackHole so the volume doesn't transiently read max.
+                        if let volume = steerVolume {
+                            writeVolume(outID, scalar: volume.scalar, muted: volume.muted)
+                        }
                         // The app has claimed BlackHole. Wait until its routing
                         // is actually enabled (diagnostics reports an output
                         // kind) before steering: switching the default output
@@ -684,6 +714,16 @@ final class LidAudioWatcher {
                         }
                         let waited = Date().timeIntervalSince(pendingSteerSince)
                         if !kind.isEmpty || waited >= Self.steerFallbackDelay {
+                            // SystemEQ reset BlackHole's virtual volume to 100%
+                            // when it launched. Put the user's saved level back
+                            // before steering so the hand-off (BlackHole ->
+                            // speakers) and SystemEQ's virtual volume carry it
+                            // instead of blasting at max.
+                            if let volume = steerVolume {
+                                writeVolume(outID, scalar: volume.scalar, muted: volume.muted)
+                                steerVolume = nil
+                                log("restored system volume \(Int((volume.scalar * 100).rounded()))% before steering")
+                            }
                             // Point its physical output at the built-in speakers:
                             // the app sees the system output change and re-routes
                             // EQ -> speakers, then re-claims BlackHole.
@@ -700,6 +740,9 @@ final class LidAudioWatcher {
                             // The user picked another device (AirPods, headphones,
                             // HDMI, DAC) while the lid is closed. Quit SystemEQ:
                             // it hands that device back as the default output.
+                            if let volume = readVolume(outID) {
+                                steerVolume = volume
+                            }
                             quitApp(app, reason: "external device selected while lid is closed (output kind: \(kind))")
                             steeredPID = 0
                         } else if kind.isEmpty {
@@ -785,9 +828,13 @@ final class LidAudioWatcher {
                 // output. Don't relaunch until the user returns to the speakers.
                 externalOutputActive = true
                 if let app {
-                    // Remember the user's choice: SystemEQ will restore the
-                    // built-in speakers as it quits, and we switch back to this
-                    // device once it has exited.
+                    // Remember the user's listening level and chosen device:
+                    // SystemEQ will restore the built-in speakers as it quits,
+                    // and we switch back to this device once it has exited.
+                    if let blackHoleID = outputDeviceID(named: Self.closedDeviceName),
+                       let volume = readVolume(blackHoleID) {
+                        steerVolume = volume
+                    }
                     externalDesiredID = outID
                     externalDesiredName = outName
                     quitApp(app, reason: "external output \"\(outName)\" in use while lid is closed")
@@ -806,6 +853,7 @@ final class LidAudioWatcher {
             externalOutputActive = false
             externalDesiredID = nil
             externalDesiredName = ""
+            steerVolume = nil
             if let app {
                 quitApp(app, reason: "lid opened")
                 steeredPID = 0
