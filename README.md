@@ -55,10 +55,14 @@ output:
   speakers and re-claims `BlackHole 2ch`.
 * **Lid open:** quit SystemEQ gracefully; if `BlackHole 2ch` is still the
   default output afterwards, switch back to the speakers explicitly.
-* **External device chosen while closed:** SystemEQ follows whatever device the
-  system output changes to; the watcher sees that in the app's diagnostics
-  (`outputKind = externalAudio | usbAudio`) and quits SystemEQ, which hands that
-  device back as the default output.
+* **External device chosen while closed (Bluetooth, headphones, HDMI, USB DAC):**
+  the watcher quits SystemEQ immediately so it stops competing for the default
+  output, and keeps the EQ chain off while that device is selected. SystemEQ
+  restores the built-in speakers when it quits, so the first selection can
+  briefly land back on the speakers — select the external device once more and
+  it stays. If you return to the built-in speakers and stay there for a few
+  seconds, the closed-lid chain re-arms automatically; opening the lid also
+  resets it.
 * **Crash safety:** if SystemEQ disappears while `BlackHole 2ch` is the default
   output (which would be silent), the watcher switches back to the speakers
   within ~1 s and relaunches the app.
@@ -175,6 +179,11 @@ with `~/bin/lid-audio-setup-eq.sh --backend blackHole`.
   transfers volume to/from the speakers).
 * If a non-managed external device is already selected when the lid closes, the
   chain stays off; audio on that device is direct and un-EQ'd by design.
+* When you switch to a Bluetooth/external device while the lid is closed,
+  SystemEQ restores the built-in speakers as it quits, so you may need to
+  select the external device once more. The watcher deliberately leaves the
+  chain off after that until you return to the speakers (a few seconds) or
+  cycle the lid.
 * Verified on SystemEQ for Mac 1.5.1; a future version may rename its
   preferences or diagnostics events that the watcher and pre-seed helper read.
 

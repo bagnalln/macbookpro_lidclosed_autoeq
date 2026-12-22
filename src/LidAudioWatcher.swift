@@ -55,9 +55,9 @@ final class LidAudioWatcher {
     static let steerGrace: TimeInterval = 2.0
     static let followUpDelay: TimeInterval = 1.5
     static let quitFallbackDelay: TimeInterval = 4.0
-    static let externalOutputGrace: TimeInterval = 0.8
     static let steerFallbackDelay: TimeInterval = 3.0
     static let idleAppRestartDelay: TimeInterval = 4.0
+    static let externalReturnGrace: TimeInterval = 5.0
 
     // MARK: - Paths
     private let home = FileManager.default.homeDirectoryForCurrentUser
@@ -91,7 +91,13 @@ final class LidAudioWatcher {
     private var quitFallbackWork: DispatchWorkItem?
     private var missingSpeakersLogged = false
     private var missingBlackHoleLogged = false
-    private var externalGraceUntil: Date?
+    /// Set when the user has chosen an external output (AirPods, headphones,
+    /// HDMI, DAC, ...) while the lid is closed. While set, the watcher does not
+    /// launch or steer SystemEQ, so the external device stays as the default
+    /// output. Cleared when the lid opens, or when the user returns to the
+    /// built-in speakers well after the external device was chosen.
+    private var externalOutputActive = false
+    private var externalOutputSince = Date.distantPast
     private var pendingSteerPID: pid_t = 0
     private var pendingSteerSince = Date.distantPast
     private var idleAppPID: pid_t = 0
@@ -453,6 +459,9 @@ final class LidAudioWatcher {
     }
 
     private func launchAppIfAllowed() {
+        if externalOutputActive {
+            return   // user chose an external output; don't re-arm the EQ chain
+        }
         guard outputDeviceNames().contains(Self.closedDeviceName) else {
             if !missingBlackHoleLogged {
                 missingBlackHoleLogged = true
@@ -581,7 +590,6 @@ final class LidAudioWatcher {
 
         if lidClosed {
             if outName == Self.closedDeviceName {
-                externalGraceUntil = nil
                 if let app {
                     let pid = app.processIdentifier
                     if steeredPID != pid {
@@ -643,8 +651,16 @@ final class LidAudioWatcher {
                     launchAppIfAllowed()
                 }
             } else if outName == speakersName {
-                externalGraceUntil = nil
-                if !running {
+                if externalOutputActive {
+                    // SystemEQ restores the built-in speakers when we quit it
+                    // for an external output. Keep the chain off during that
+                    // hand-back; only re-arm if the user is still on the
+                    // speakers well after the external device was chosen.
+                    if !running && Date().timeIntervalSince(externalOutputSince) > Self.externalReturnGrace {
+                        externalOutputActive = false
+                        launchAppIfAllowed()
+                    }
+                } else if !running {
                     steeredPID = 0
                     pendingSteerPID = 0
                     idleAppPID = 0
@@ -668,29 +684,23 @@ final class LidAudioWatcher {
                     }
                 }
             } else {
-                // External device in use while the lid is closed: do not redirect
-                // it and do not apply EQ to it. Give SystemEQ a short grace
-                // period to claim BlackHole for the new device (so quitting it
-                // hands that same device back instead of the speakers).
-                if app == nil {
-                    externalGraceUntil = nil
-                } else if let app {
-                    if let deadline = externalGraceUntil {
-                        if Date() >= deadline {
-                            externalGraceUntil = nil
-                            quitApp(app, reason: "external output \"\(outName)\" in use while lid is closed")
-                            steeredPID = 0
-                        } else {
-                            scheduleEvaluate(after: max(0.1, deadline.timeIntervalSinceNow), reason: "externalOutputCheck")
-                        }
-                    } else {
-                        externalGraceUntil = Date().addingTimeInterval(Self.externalOutputGrace)
-                        scheduleEvaluate(after: Self.externalOutputGrace, reason: "externalOutputCheck")
-                    }
+                // External device in use while the lid is closed (AirPods,
+                // headphones, HDMI, USB DAC, ...). Quit SystemEQ immediately so
+                // it releases BlackHole and stops fighting for the default
+                // output. Don't relaunch until the user returns to the speakers.
+                if !externalOutputActive {
+                    externalOutputSince = Date()
+                }
+                externalOutputActive = true
+                if let app {
+                    quitApp(app, reason: "external output \"\(outName)\" in use while lid is closed")
+                    steeredPID = 0
+                    pendingSteerPID = 0
                 }
             }
         } else {
             // Lid open: bypass the EQ chain.
+            externalOutputActive = false
             if let app {
                 quitApp(app, reason: "lid opened")
                 steeredPID = 0

@@ -21,14 +21,14 @@ pkill -x "lid-audio-watcher" 2>/dev/null || true
 
 # --- Build the Swift watcher ---
 if [ -f "$SRC" ]; then
-    SWIFTC="$(xcrun --find swiftc 2>/dev/null || command -v swiftc || true)"
-    if [ -z "$SWIFTC" ]; then
+    if ! xcrun --find swiftc >/dev/null 2>&1; then
         echo "ERROR: swiftc not found. Install the Xcode Command Line Tools: xcode-select --install" >&2
         exit 1
     fi
     TMP_BIN="$(mktemp "${TMPDIR:-/tmp}/lid-audio-watcher.XXXXXX")"
     echo "Compiling $(basename "$SRC")..."
-    "$SWIFTC" -O -swift-version 5 -o "$TMP_BIN" "$SRC"
+    # Use xcrun so the SDK / toolchain environment is set up correctly.
+    xcrun swiftc -O -swift-version 5 -o "$TMP_BIN" "$SRC"
     install -m 755 "$TMP_BIN" "$BIN"
     rm -f "$TMP_BIN"
 elif [ ! -x "$BIN" ]; then
