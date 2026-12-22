@@ -102,6 +102,9 @@ final class LidAudioWatcher {
     /// selection sticks.
     private var externalDesiredID: AudioDeviceID?
     private var externalDesiredName = ""
+    /// Output devices seen on the previous evaluation. Used to detect a freshly
+    /// connected device (e.g. Bluetooth earbuds) appearing in the device list.
+    private var knownOutputIDs: Set<AudioDeviceID>?
     private var pendingSteerPID: pid_t = 0
     private var pendingSteerSince = Date.distantPast
     private var idleAppPID: pid_t = 0
@@ -247,6 +250,23 @@ final class LidAudioWatcher {
         var size = UInt32(MemoryLayout<UInt32>.size)
         guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &transport) == noErr else { return 0 }
         return transport
+    }
+
+    private func isBluetoothTransport(_ id: AudioDeviceID) -> Bool {
+        let transport = transportType(id)
+        if transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE {
+            return true
+        }
+        #if LID_AUDIO_TEST
+        // Test-only: let a runtime aggregate device stand in for Bluetooth so
+        // the connect-detection path can be exercised without toggling real
+        // Bluetooth hardware. Never compiled into the shipped binary.
+        if ProcessInfo.processInfo.environment["LID_AUDIO_TEST_AGG_AS_BT"] == "1",
+           transport == kAudioDeviceTransportTypeAggregate {
+            return true
+        }
+        #endif
+        return false
     }
 
     func outputChannelCount(_ id: AudioDeviceID) -> Int {
@@ -572,9 +592,54 @@ final class LidAudioWatcher {
 
     // MARK: - Decision logic
 
+    /// Tracks which output devices exist and, when the lid is closed, switches
+    /// to a freshly appeared Bluetooth output (AirPods, Bluetooth headphones,
+    /// ...) while the current output is one we manage (the BlackHole EQ chain
+    /// or the built-in speakers). This mirrors macOS's default "switch to
+    /// newly connected headphones" behaviour, which is bypassed while SystemEQ
+    /// owns the default output. Returns true if a switch was initiated.
+    private func maybeAutoSwitchToFreshBluetooth(lidClosed: Bool, currentOutName: String, currentOutID: AudioDeviceID) -> Bool {
+        let current = Set(allDeviceIDs().filter { outputChannelCount($0) > 0 })
+        defer { knownOutputIDs = current }
+        guard let known = knownOutputIDs else {
+            // First evaluation after launch: seed the set, don't treat devices
+            // that were already connected as fresh.
+            return false
+        }
+        guard lidClosed else { return false }
+        let fresh = current.subtracting(known)
+        guard !fresh.isEmpty else { return false }
+
+        // Only switch away from an output we control. Never yank audio from an
+        // external device the user is already listening on.
+        let speakersName = speakersDeviceID().flatMap { deviceName($0) } ?? ""
+        guard currentOutName == Self.closedDeviceName || (currentOutName == speakersName && !speakersName.isEmpty) else {
+            return false
+        }
+
+        // Prefer the fresh Bluetooth device with the most output channels
+        // (Bluetooth headsets can expose a mono Hands-Free device alongside the
+        // stereo A2DP device).
+        let freshBluetooth = fresh.filter { isBluetoothTransport($0) }
+        guard let target = freshBluetooth.max(by: { outputChannelCount($0) < outputChannelCount($1) }) else {
+            return false
+        }
+        let name = deviceName(target) ?? "?"
+        log("freshly connected Bluetooth output \"\(name)\" detected; switching to it")
+        return switchOutput(to: target, from: currentOutID, why: "freshly connected Bluetooth output \"\(name)\"", mirrorVolume: false)
+    }
+
     func evaluate(trigger: String) {
         guard let lidClosed = lidIsClosed() else { return }   // desktop Mac or transient error
         guard let outID = defaultOutputDeviceID(), let outName = deviceName(outID) else { return }
+
+        if maybeAutoSwitchToFreshBluetooth(lidClosed: lidClosed, currentOutName: outName, currentOutID: outID) {
+            // The default-output event will re-evaluate; schedule a fallback
+            // in case it doesn't arrive.
+            scheduleEvaluate(after: 0.5, reason: "postAutoSwitchToBluetooth")
+            return
+        }
+
         let app = eqRunningApp()
         let running = app != nil
         if !running {
