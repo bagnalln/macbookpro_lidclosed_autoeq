@@ -57,7 +57,6 @@ final class LidAudioWatcher {
     static let quitFallbackDelay: TimeInterval = 4.0
     static let steerFallbackDelay: TimeInterval = 3.0
     static let idleAppRestartDelay: TimeInterval = 4.0
-    static let externalReturnGrace: TimeInterval = 5.0
 
     // MARK: - Paths
     private let home = FileManager.default.homeDirectoryForCurrentUser
@@ -95,9 +94,14 @@ final class LidAudioWatcher {
     /// HDMI, DAC, ...) while the lid is closed. While set, the watcher does not
     /// launch or steer SystemEQ, so the external device stays as the default
     /// output. Cleared when the lid opens, or when the user returns to the
-    /// built-in speakers well after the external device was chosen.
+    /// built-in speakers after the external device was in use.
     private var externalOutputActive = false
-    private var externalOutputSince = Date.distantPast
+    /// The external device the user chose right before we quit SystemEQ. When
+    /// SystemEQ quits it restores the built-in speakers as the default output;
+    /// once it has exited we switch back to this device so the user's first
+    /// selection sticks.
+    private var externalDesiredID: AudioDeviceID?
+    private var externalDesiredName = ""
     private var pendingSteerPID: pid_t = 0
     private var pendingSteerSince = Date.distantPast
     private var idleAppPID: pid_t = 0
@@ -260,6 +264,16 @@ final class LidAudioWatcher {
         allDeviceIDs().filter { outputChannelCount($0) > 0 }.compactMap { deviceName($0) }
     }
 
+    /// Resolve the remembered external device to a currently-valid output
+    /// device. Prefers the same AudioDeviceID; falls back to a name match if the
+    /// device reconnected and got a new ID.
+    private func validExternalTarget(id: AudioDeviceID, name: String) -> AudioDeviceID? {
+        if let currentName = deviceName(id), currentName == name, outputChannelCount(id) > 0 {
+            return id
+        }
+        return allDeviceIDs().first { outputChannelCount($0) > 0 && deviceName($0) == name }
+    }
+
     /// The built-in speakers (MacBook Pro Speakers / MacBook Air Speakers / Built-in Output).
     func speakersDeviceID() -> AudioDeviceID? {
         let ids = allDeviceIDs().filter { outputChannelCount($0) > 0 }
@@ -272,8 +286,7 @@ final class LidAudioWatcher {
         }
     }
 
-    private func setDefaultOutputDevice(_ id: AudioDeviceID) -> Bool {
-        var addr = audioAddress(kAudioHardwarePropertyDefaultOutputDevice)
+    private func setDefaultOutputDevice(_ id: AudioDeviceID) -> Bool {        var addr = audioAddress(kAudioHardwarePropertyDefaultOutputDevice)
         var deviceID = id
         let status = AudioObjectSetPropertyData(
             systemObject, &addr, 0, nil, UInt32(MemoryLayout<AudioDeviceID>.size), &deviceID
@@ -652,11 +665,28 @@ final class LidAudioWatcher {
                 }
             } else if outName == speakersName {
                 if externalOutputActive {
-                    // SystemEQ restores the built-in speakers when we quit it
-                    // for an external output. Keep the chain off during that
-                    // hand-back; only re-arm if the user is still on the
-                    // speakers well after the external device was chosen.
-                    if !running && Date().timeIntervalSince(externalOutputSince) > Self.externalReturnGrace {
+                    if let desiredID = externalDesiredID {
+                        // SystemEQ restores the built-in speakers when it quits
+                        // for the external device the user chose. Once the app
+                        // has actually exited, switch back to that device so the
+                        // user's first selection sticks.
+                        if !running {
+                            let target = validExternalTarget(id: desiredID, name: externalDesiredName)
+                            externalDesiredID = nil
+                            externalDesiredName = ""
+                            if let target {
+                                switchOutput(to: target, from: outID, why: "restore external output after EQ quit", mirrorVolume: false)
+                            } else {
+                                log("external output is no longer available; staying on the built-in speakers")
+                            }
+                            scheduleEvaluate(after: 0.5, reason: "postExternalRestore")
+                        } else {
+                            // App still terminating; check again shortly.
+                            scheduleEvaluate(after: 0.5, reason: "awaitingEqQuitForExternal")
+                        }
+                    } else if !running {
+                        // The user selected the built-in speakers after using an
+                        // external device: re-arm the closed-lid EQ chain.
                         externalOutputActive = false
                         launchAppIfAllowed()
                     }
@@ -688,19 +718,29 @@ final class LidAudioWatcher {
                 // headphones, HDMI, USB DAC, ...). Quit SystemEQ immediately so
                 // it releases BlackHole and stops fighting for the default
                 // output. Don't relaunch until the user returns to the speakers.
-                if !externalOutputActive {
-                    externalOutputSince = Date()
-                }
                 externalOutputActive = true
                 if let app {
+                    // Remember the user's choice: SystemEQ will restore the
+                    // built-in speakers as it quits, and we switch back to this
+                    // device once it has exited.
+                    externalDesiredID = outID
+                    externalDesiredName = outName
                     quitApp(app, reason: "external output \"\(outName)\" in use while lid is closed")
                     steeredPID = 0
                     pendingSteerPID = 0
+                    scheduleEvaluate(after: Self.quitFallbackDelay, reason: "externalHandbackCheck")
+                } else if externalDesiredID != nil {
+                    // The app is already gone and the external device is still
+                    // selected, so there was no speaker hand-back to undo.
+                    externalDesiredID = nil
+                    externalDesiredName = ""
                 }
             }
         } else {
             // Lid open: bypass the EQ chain.
             externalOutputActive = false
+            externalDesiredID = nil
+            externalDesiredName = ""
             if let app {
                 quitApp(app, reason: "lid opened")
                 steeredPID = 0
